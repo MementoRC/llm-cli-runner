@@ -329,13 +329,13 @@ class LeanMCPInterface:
                 context={"requested_provider": "gemini"},
             )
 
-    def _default_provider(self) -> str:
-        """Return the configured default provider (falls back to llama)."""
+    def _default_provider(self) -> str | None:
+        """Return the configured default provider, or None when there is none."""
         try:
             name = self.config_manager.get_default_provider()
         except Exception:
-            return "llama"
-        return name if isinstance(name, str) and name else "llama"
+            return None
+        return name if isinstance(name, str) and name else None
 
     # Tool implementations
     async def _llm_complete(
@@ -355,7 +355,7 @@ class LeanMCPInterface:
         requested_provider = provider
         default_provider = None if requested_provider else self._default_provider()
         provider, aliased = resolve_provider_name(
-            requested_provider or default_provider or "llama"
+            requested_provider or default_provider or ""
         )
         aliased = aliased and requested_provider is not None
         # Label for notifications until a response names the actual provider

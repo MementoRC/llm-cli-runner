@@ -390,7 +390,12 @@ class TestDefaultProviderExplicitOnly:
 
         monkeypatch.setenv("MCP_DEFAULT_PROVIDER", name)
         config_file = tmp_path / "config.json"
-        config_file.write_text(json.dumps({}))
+        # Enable the provider explicitly so this does not depend on the CLI
+        config_file.write_text(
+            json.dumps(
+                {"providers": {name: {"enabled": True}, "llama": {"enabled": True}}}
+            )
+        )
         with patch.object(config_mod, "logger") as mock_logger:
             ConfigManager(str(config_file)).load_configuration()
         warnings = [c.args[0] for c in mock_logger.warning.call_args_list]
