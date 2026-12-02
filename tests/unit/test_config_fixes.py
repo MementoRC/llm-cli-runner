@@ -110,6 +110,45 @@ class TestDefaultProvider:
         with pytest.raises(ConfigurationError, match="default_provider 'gemini'"):
             ConfigManager(path).get_default_provider()
 
+    @pytest.mark.parametrize(
+        ("default", "table", "expected"),
+        [
+            ("agy", "gemini", "agy"),
+            ("claude", "anthropic", "claude"),
+            ("gemini", "agy", "agy"),
+            ("anthropic", "claude", "claude"),
+        ],
+    )
+    def test_explicit_default_alias_aware(
+        self, tmp_path: Path, default: str, table: str, expected: str
+    ) -> None:
+        path = _write(
+            tmp_path,
+            f'default_provider = "{default}"\n[providers.{table}]\nenabled = true\n',
+        )
+        assert ConfigManager(path).get_default_provider() == expected
+
+    @pytest.mark.parametrize("raw", ["LLAMA", " llama ", " Llama"])
+    def test_explicit_default_normalized(self, tmp_path: Path, raw: str) -> None:
+        path = _write(
+            tmp_path,
+            f'default_provider = "{raw}"\n[providers.llama]\nenabled = true\n',
+        )
+        default = ConfigManager(path).get_default_provider()
+        assert default == "llama"
+        from mcp_server_llm_cli_runner.core.models import ProviderType
+
+        assert ProviderType(default) is ProviderType.LLAMA
+
+    def test_alias_default_still_rejected_when_disabled(self, tmp_path: Path) -> None:
+        path = _write(
+            tmp_path,
+            'default_provider = "agy"\n'
+            "[providers.gemini]\nenabled = false\n[providers.llama]\nenabled = true\n",
+        )
+        with pytest.raises(ConfigurationError, match="not an enabled provider"):
+            ConfigManager(path).get_default_provider()
+
     def test_explicit_env_default_disabled_raises(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

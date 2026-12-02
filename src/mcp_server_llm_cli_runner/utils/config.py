@@ -1230,12 +1230,22 @@ class ConfigManager:
         from mcp_server_llm_cli_runner.core.models import resolve_provider_name
 
         enabled = [p.name for p in server_config.providers if p.enabled]
-        enabled_lower = {n.lower() for n in enabled}
         current = server_config.default_provider or ""
 
+        def canonical(name: str) -> str:
+            return resolve_provider_name(name.strip().lower())[0].strip().lower()
+
+        enabled_lower = {n.strip().lower() for n in enabled}
+        enabled_canonical = {canonical(n) for n in enabled}
+
         if explicit:
-            resolved = resolve_provider_name(current)[0].strip().lower()
-            if current.strip().lower() in enabled_lower or resolved in enabled_lower:
+            normalized = current.strip().lower()
+            resolved = canonical(current)
+            if normalized in enabled_lower:
+                server_config.default_provider = normalized
+                return
+            if resolved in enabled_canonical:
+                server_config.default_provider = resolved
                 return
             raise ConfigurationError(
                 f"default_provider '{current}' is not an enabled provider. "
