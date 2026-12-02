@@ -17,9 +17,12 @@ Example:
 """
 
 import base64
+import contextlib
 import os
 import re
 import shutil
+import stat
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -287,7 +290,7 @@ class ServerConfig(BaseModel):
         ... )
     """
 
-    default_provider: str = "llama"
+    default_provider: str | None = "llama"
     max_concurrent_requests: int = Field(default=10, ge=1, le=100)
     request_timeout_seconds: int = Field(
         default=120, ge=1, le=300
@@ -570,6 +573,16 @@ class APIKeyManager:
         """
         return provider in self._encrypted_keys
 
+    @staticmethod
+    def _refuse_symlink(file_path: str) -> None:
+        """Raise OSError if file_path is a symlink (a missing path is fine)."""
+        try:
+            is_link = stat.S_ISLNK(os.lstat(file_path).st_mode)
+        except FileNotFoundError:
+            return
+        if is_link:
+            raise OSError(f"{file_path} is a symlink")
+
     def save_encryption_key(self, file_path: str) -> None:
         """Save the encryption key to a file.
 
@@ -579,11 +592,30 @@ class APIKeyManager:
         Example:
             >>> manager.save_encryption_key("/secure/path/key.bin")
         """
+        tmp_path = os.path.join(
+            os.path.dirname(os.path.abspath(file_path)),
+            f".{os.path.basename(file_path)}.{uuid.uuid4().hex}.tmp",
+        )
         try:
-            with open(file_path, "wb") as f:
+            # Refuse a symlink at the destination (also covers no O_NOFOLLOW)
+            self._refuse_symlink(file_path)
+
+            # Write a private temp file, then atomically replace the destination
+            # so a failed write leaves any existing key intact.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_path, flags, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(f.fileno(), 0o600)
                 f.write(self._encryption_key)
+                f.flush()
+                os.fsync(f.fileno())
+            self._refuse_symlink(file_path)  # re-check just before the replace
+            os.replace(tmp_path, file_path)
             logger.info("Encryption key saved", path=file_path)
         except Exception as e:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
             raise ConfigurationError(f"Failed to save encryption key: {e}") from e
 
     def load_encryption_key(self, file_path: str) -> None:
@@ -948,27 +980,26 @@ class ConfigManager:
             if self.config_path:
                 try:
                     config_data = self._load_config_file()
-                    # Store server section from file for get_server_config() method
-                    self._file_server_data = config_data.get("server", {})
-                    # Validate server section if present
-                    if "server" in config_data:
-                        self._validate_server_config(config_data["server"])
                 except ConfigurationError as e:
                     # If file doesn't exist, continue with environment only
                     if "not found" in str(e):
                         logger.warning(
                             f"Configuration file not found: {self.config_path}, using environment only"
                         )
-                        self._file_server_data = {}
                     else:
                         # Re-raise other configuration errors
                         raise
-            else:
-                self._file_server_data = {}
 
-            # Environment variables override file configuration
-            env_config = EnvironmentLoader.get_server_config()  # type: ignore
-            config_data.update(env_config)
+            # Precedence: explicitly set env var > config file (top level >
+            # [server] section) > built-in default. Merge first, then validate,
+            # so an invalid file value overridden by an env var is accepted.
+            server_data = self._merge_server_data(config_data)
+            self._validate_server_config(server_data)
+            self._file_server_data = server_data
+            for key in self._ENV_SERVER_VARS:
+                if key in server_data:
+                    config_data[key] = server_data[key]
+            default_explicit = "default_provider" in config_data
 
             # Transform providers dict to list format if needed
             if "providers" in config_data and isinstance(
@@ -987,17 +1018,38 @@ class ConfigManager:
                         "claude": "anthropic",  # CLI/OAuth, no API key
                         "anthropic": "anthropic",
                     }
-                    if name not in provider_type_map:
-                        valid_names = ", ".join(sorted(provider_type_map))
-                        raise ConfigurationError(
-                            f"Unknown provider '{name}' in configuration. "
-                            f"Valid providers: {valid_names}"
+                    valid_types = sorted(
+                        {"gemini", "agy", "llama", "claude", "anthropic"}
+                    )
+                    if "provider_type" in provider_config:
+                        # An explicit provider_type always wins over the table
+                        # name; an empty or None value is invalid, not "unset"
+                        explicit_type = provider_config["provider_type"]
+                        explicit_str = str(
+                            getattr(explicit_type, "value", explicit_type)
                         )
-                    provider_config["provider_type"] = provider_type_map[name]
+                        if explicit_str not in valid_types:
+                            raise ConfigurationError(
+                                f"Unknown provider_type '{explicit_str}' for provider "
+                                f"'{name}'. Valid provider types: "
+                                f"{', '.join(valid_types)}"
+                            )
+                        resolved_type = (
+                            "anthropic" if explicit_str == "claude" else explicit_str
+                        )
+                    elif name in provider_type_map:
+                        resolved_type = provider_type_map[name]
+                    else:
+                        raise ConfigurationError(
+                            f"Unknown provider '{name}' in configuration and no "
+                            f"explicit provider_type set. Valid provider types: "
+                            f"{', '.join(valid_types)}"
+                        )
+                    provider_config["provider_type"] = resolved_type
 
                     # claude uses the CLI's own OAuth login: never read or store
                     # an API key for it (ANTHROPIC_API_KEY must not leak in).
-                    is_cli_oauth = provider_type_map[name] == "anthropic"
+                    is_cli_oauth = resolved_type == "anthropic"
                     if is_cli_oauth:
                         provider_config.pop("api_key", None)
 
@@ -1029,16 +1081,8 @@ class ConfigManager:
                         provider_config["model_name"] = provider_config["model"]
                     elif "model_name" not in provider_config:
                         # Add default model_name if neither is present
-                        model_defaults = {
-                            "google": "gemini-pro",
-                            "llama": "llama-2-7b-chat",
-                            "gemini": "gemini-pro",
-                            "agy": "default",
-                            "claude": "sonnet",
-                            "anthropic": "sonnet",
-                        }
-                        provider_config["model_name"] = model_defaults.get(
-                            name, "default-model"
+                        provider_config["model_name"] = self._MODEL_DEFAULTS.get(
+                            resolved_type, "default-model"
                         )
 
                     # Map max_tokens to default_max_tokens for ProviderConfig compatibility
@@ -1087,14 +1131,20 @@ class ConfigManager:
                         or entry.get("provider_type")
                     ) in ("claude", "anthropic"):
                         entry.pop("api_key", None)
-                    ptype = entry.get("provider_type")
-                    ptype_str = str(getattr(ptype, "value", ptype)) if ptype else ""
-                    if ptype_str and ptype_str not in supported_types:
-                        raise ConfigurationError(
-                            f"Unknown provider type '{ptype_str}' for provider "
-                            f"'{entry.get('name', '?')}'. "
-                            f"Valid providers: {', '.join(sorted(supported_types))}"
-                        )
+                    if "provider_type" in entry:
+                        ptype = entry["provider_type"]
+                        ptype_str = str(getattr(ptype, "value", ptype))
+                        if ptype_str not in supported_types:
+                            raise ConfigurationError(
+                                f"Unknown provider type '{ptype_str}' for provider "
+                                f"'{entry.get('name', '?')}'. "
+                                f"Valid providers: {', '.join(sorted(supported_types))}"
+                            )
+                        resolved = "anthropic" if ptype_str == "claude" else ptype_str
+                        if "model_name" not in entry:
+                            entry["model_name"] = entry.get(
+                                "model", self._MODEL_DEFAULTS[resolved]
+                            )
 
             # Create default providers if none specified
             if "providers" not in config_data:
@@ -1102,6 +1152,7 @@ class ConfigManager:
 
             # Validate and create configuration
             server_config = ServerConfig(**config_data)
+            self._resolve_default_provider(server_config, default_explicit)
             if (server_config.default_provider or "").strip().lower() in (
                 "claude",
                 "anthropic",
@@ -1126,6 +1177,94 @@ class ConfigManager:
             if isinstance(e, ValidationError):
                 raise
             raise ConfigurationError(f"Failed to load configuration: {e}") from e
+
+    # Default model_name per resolved provider type
+    _MODEL_DEFAULTS = {
+        "llama": "llama-2-7b-chat",
+        "gemini": "gemini-pro",
+        "agy": "default",
+        "anthropic": "sonnet",
+    }
+
+    # ServerConfig key -> environment variable that overrides it
+    _ENV_SERVER_VARS = {
+        "default_provider": "MCP_DEFAULT_PROVIDER",
+        "max_concurrent_requests": "MCP_MAX_CONCURRENT",
+        "request_timeout_seconds": "MCP_REQUEST_TIMEOUT",
+        "enable_metrics": "MCP_ENABLE_METRICS",
+        "log_level": "MCP_LOG_LEVEL",
+    }
+
+    def _get_env_server_overrides(self) -> dict[str, Any]:
+        """Return validated server settings for env vars that are actually set."""
+        env_config = EnvironmentLoader.get_server_config()  # type: ignore
+        overrides = {
+            key: env_config[key]
+            for key, var in self._ENV_SERVER_VARS.items()
+            if var in os.environ
+        }
+        for key, var in (("host", "MCP_SERVER_HOST"), ("port", "MCP_SERVER_PORT")):
+            if var in os.environ:
+                overrides[key] = os.environ[var]
+        return overrides
+
+    def _merge_server_data(self, config_data: dict[str, Any]) -> dict[str, Any]:
+        """Merge server settings: env var > top-level file key > [server] > unset."""
+        merged: dict[str, Any] = {}
+        file_server = config_data.get("server")
+        if isinstance(file_server, dict):
+            merged.update(file_server)
+        for key in ("host", "port", *self._ENV_SERVER_VARS):
+            if key in config_data:
+                merged[key] = config_data[key]
+        merged.update(self._get_env_server_overrides())
+        return merged
+
+    @staticmethod
+    def _resolve_default_provider(server_config: ServerConfig, explicit: bool) -> None:
+        """Validate an explicit default provider or derive one from enabled ones.
+
+        Raises:
+            ConfigurationError: If an explicit default provider is not enabled
+        """
+        from mcp_server_llm_cli_runner.core.models import resolve_provider_name
+
+        enabled = [p.name for p in server_config.providers if p.enabled]
+        current = server_config.default_provider or ""
+
+        def canonical(name: str) -> str:
+            return resolve_provider_name(name.strip().lower())[0].strip().lower()
+
+        enabled_lower = {n.strip().lower() for n in enabled}
+        enabled_canonical = {canonical(n) for n in enabled}
+
+        if explicit:
+            normalized = current.strip().lower()
+            resolved = canonical(current)
+            if normalized in enabled_lower:
+                server_config.default_provider = normalized
+                return
+            if resolved in enabled_canonical:
+                server_config.default_provider = resolved
+                return
+            raise ConfigurationError(
+                f"default_provider '{current}' is not an enabled provider. "
+                f"Enabled providers: {', '.join(sorted(enabled)) or 'none'}"
+            )
+
+        # Anthropic-type providers (claude) are explicit-only, whatever their name
+        candidates = [
+            p.name
+            for p in server_config.providers
+            if p.enabled
+            and str(getattr(p.provider_type, "value", p.provider_type)) != "anthropic"
+        ]
+        for preferred in ("gemini", "llama", "agy"):
+            if preferred in candidates:
+                server_config.default_provider = preferred
+                return
+        # No eligible default: None rather than a disabled provider
+        server_config.default_provider = sorted(candidates)[0] if candidates else None
 
     def _load_config_file(self) -> dict[str, Any]:
         """Load configuration from TOML or JSON file.
@@ -1163,36 +1302,46 @@ class ConfigManager:
         except Exception as e:
             raise ConfigurationError(f"Failed to parse configuration file: {e}") from e
 
+    @staticmethod
+    def _coerce_port(port: Any) -> int:
+        """Coerce a port value to int and check it is within 1-65535.
+
+        Raises:
+            ValidationError: For bools, non-integral numbers, non-numeric
+                strings and out-of-range values
+        """
+        from mcp_server_llm_cli_runner.utils.errors import ValidationError
+
+        if isinstance(port, bool) or not isinstance(port, int | float | str):
+            raise ValidationError(f"Port must be a valid integer, got '{port}'")
+        try:
+            if isinstance(port, float):
+                if not port.is_integer():
+                    raise ValueError(port)
+                port_int = int(port)
+            else:
+                port_int = int(port)
+        except (ValueError, OverflowError) as e:
+            raise ValidationError(f"Port must be a valid integer, got '{port}'") from e
+        if port_int < 1 or port_int > 65535:
+            raise ValidationError(f"Port must be between 1 and 65535, got {port_int}")
+        return port_int
+
     def _validate_server_config(self, server_config: dict[str, Any]) -> None:
-        """Validate server configuration section from file.
+        """Validate (and normalise the port of) the merged server settings.
 
         Args:
-            server_config: Server configuration dictionary from file
+            server_config: Merged server configuration dictionary; the port is
+                coerced to int in place
 
         Raises:
             ValidationError: If server configuration is invalid
         """
         from mcp_server_llm_cli_runner.utils.errors import ValidationError
 
-        # Validate port if present
+        # Validate port if present (coerced to int, range-checked)
         if "port" in server_config:
-            port = server_config["port"]
-            if isinstance(port, str):
-                try:
-                    port_int = int(port)
-                    if port_int < 1 or port_int > 65535:
-                        raise ValidationError(
-                            f"Port must be between 1 and 65535, got {port_int}"
-                        )
-                except ValueError as e:
-                    raise ValidationError(
-                        f"Port must be a valid integer, got '{port}'"
-                    ) from e
-            elif isinstance(port, int):
-                if port < 1 or port > 65535:
-                    raise ValidationError(
-                        f"Port must be between 1 and 65535, got {port}"
-                    )
+            server_config["port"] = self._coerce_port(server_config["port"])
 
         # Validate host if present
         if "host" in server_config:
@@ -1312,11 +1461,11 @@ class ConfigManager:
                 return config_dict
         return None
 
-    def get_default_provider(self) -> str:
+    def get_default_provider(self) -> str | None:
         """Get the default provider name.
 
         Returns:
-            Default provider name
+            Default provider name, or None when no eligible provider is enabled
         """
         config = self._ensure_config_loaded()
         return config.default_provider
@@ -1350,6 +1499,9 @@ class ConfigManager:
         This method provides the interface expected by integration tests.
         """
         self.config = self._load_configuration()
+        # Drop the merged server-settings cache so it is rebuilt from the new load
+        if hasattr(self, "_cached_server_config"):
+            delattr(self, "_cached_server_config")
         logger.info(
             "Configuration loaded successfully",
             provider_count=len(self.config.providers),
@@ -1366,15 +1518,11 @@ class ConfigManager:
         if not hasattr(self, "_cached_server_config"):
             # Ensure config is loaded before accessing it
             config = self._ensure_config_loaded()
-            # Start with file-based server config if available, then environment overrides
+            # Merged (file + environment) and validated at load time
             server_data = getattr(self, "_file_server_data", {})
             self._cached_server_config = {
-                "host": os.getenv(
-                    "MCP_SERVER_HOST", server_data.get("host", "localhost")
-                ),
-                "port": int(
-                    os.getenv("MCP_SERVER_PORT", str(server_data.get("port", 8000)))
-                ),
+                "host": server_data.get("host", "localhost"),
+                "port": int(server_data.get("port", 8000)),
                 "log_level": config.log_level,
                 "default_provider": config.default_provider,
                 "max_concurrent_requests": config.max_concurrent_requests,

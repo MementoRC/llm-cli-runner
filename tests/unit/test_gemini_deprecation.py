@@ -210,6 +210,20 @@ async def test_llm_complete_notification_labels():
     assert sent["llm/completed"]["provider"] == "agy"
 
 
+async def test_llm_complete_no_default_provider_uses_auto_label_and_no_hint():
+    interface = _interface()
+    interface.config_manager.get_default_provider.return_value = None
+    interface._send_notification = AsyncMock()
+
+    await interface._llm_complete("hello")
+
+    request = interface.manager.route_request.call_args.args[0]
+    assert request.provider is None
+    assert request.metadata == {}
+    sent = {c.args[0]: c.args[1] for c in interface._send_notification.call_args_list}
+    assert sent["llm/started"]["provider"] == "auto"
+
+
 def _manager(agy_available: bool, llama_available: bool = True):
     """Real ProviderManager routing over a fake registry."""
     from mcp_server_llm_cli_runner.core.models import ProviderType
