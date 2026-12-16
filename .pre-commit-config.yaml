@@ -2,25 +2,28 @@
 # Pre-commit hooks configuration for MCP Server LLM CLI Runner
 # Follows enterprise security standards and comprehensive quality validation
 
+default_install_hook_types: [pre-commit, pre-push]
+
 repos:
   # Security and vulnerability scanning
   - repo: https://github.com/PyCQA/bandit
     rev: 1.7.6
     hooks:
       - id: bandit
-        args: ["-c", ".bandit", "-r", "src/"]
+        # No config file; gate on medium+ (high-only is the pixi security-scan task)
+        args: ["-r", "src/", "--severity-level", "medium"]
         pass_filenames: false
 
-  # pip-audit check for known vulnerabilities
+  # Vulnerability scan of the installed default env (syft + grype); ignores in .grype.yaml
   - repo: local
     hooks:
-      - id: pip-audit
-        name: pip-audit
-        entry: pixi run -e audit audit
+      - id: vuln-scan
+        name: vuln-scan (syft+grype)
+        entry: pixi run -e audit vuln-scan
         language: system
         pass_filenames: false
-        require_serial: true
-        files: ^(pyproject\.toml|pixi\.lock)$
+        always_run: true
+        stages: [pre-push]
 
   # Code formatting and style with Ruff, run from the pixi quality env so
   # there is one ruff binary shared with CI (no separate rev pin to keep in sync)

@@ -143,7 +143,7 @@ jobs:
         echo "📦 Testing critical package availability for $MATRIX_PLATFORM..."
 
         # Test if critical packages are available on this platform
-        CRITICAL_PACKAGES=("pytest" "ruff" "pyright" "bandit" "pip-audit")
+        CRITICAL_PACKAGES=("pytest" "ruff" "pyright" "bandit" "syft" "grype")
 
         for package in "${CRITICAL_PACKAGES[@]}"; do
           if pixi search "$package" --platform "$MATRIX_PLATFORM" | grep -q "$package"; then

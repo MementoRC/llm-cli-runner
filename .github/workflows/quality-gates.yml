@@ -132,3 +132,43 @@ jobs:
       quality-tier: ${{ inputs.tier || 'essential' }}
       success: ${{ job.status == 'success' }}
       fail-fast: ${{ inputs.fail-fast }}
+
+  dependency-audit:
+    name: Dependency Vulnerability Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup pixi
+      uses: prefix-dev/setup-pixi@v0.8.11
+      with:
+        pixi-version: ${{ env.PIXI_VERSION }}
+        environments: default audit
+        cache: true
+        cache-key: dependency-audit-${{ runner.os }}-${{ hashFiles('pyproject.toml', 'pixi.lock') }}
+        manifest-path: pyproject.toml
+
+    - name: Get date for grype DB cache
+      id: date
+      run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache grype DB
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/grype/db
+        key: grype-db-${{ runner.os }}-${{ steps.date.outputs.date }}
+        restore-keys: |
+          grype-db-${{ runner.os }}-
+
+    - name: Vulnerability scan (fails on High/Critical)
+      run: pixi run -e audit vuln-scan
+
+    - name: Upload SBOM
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: sbom-syft-json
+        path: build/sbom/syft.json
+        retention-days: 14

@@ -114,25 +114,20 @@ vulture = ">=2.11"  # Dead code detection
 # Git Hooks
 pre-commit = ">=3.0.0"
 
-# Dedicated dependency audit env. pip-audit cannot run on Python 3.15: its pip_api
-# dependency vendors a pyparsing that imports `sre_constants`, removed in 3.15.
-# So pip-audit runs on an older Python and scans the default env's site-packages
-# via --path. Move back to the default Python once pip-audit supports 3.15.
+# Dedicated dependency audit env (syft + grype scan the default env).
 [tool.pixi.feature.audit.dependencies]
 python = ">=3.13,<3.15"
-pip-audit = ">=2.6.0"
-filelock = "*"  # needed by cachecontrol's FileCache; not pulled in by the conda pip-audit package
+# Vulnerability audit: syft (SBOM) + grype (matcher); covers Python and native conda libs
+syft = ">=1.57"
+grype = ">=0.122"
 
 [tool.pixi.feature.audit.tasks]
-# Depends on the default env being installed (the dependency task installs it first).
-# diskcache (transitive via fastmcp) has no upstream fix; ignore until a release exists.
-audit = { cmd = "pip-audit --skip-editable --path .pixi/envs/default/lib/python3.*/site-packages --ignore-vuln CVE-2025-69872", depends-on = [{ task = "dev-setup", environment = "default" }] }
+# The target env (default) must be installed first: `pixi install -e default`
+vuln-sbom = "mkdir -p build/sbom && syft scan dir:.pixi/envs/default -o syft-json=build/sbom/syft.json"
+vuln-scan = { cmd = "grype sbom:build/sbom/syft.json --fail-on high --config .grype.yaml", depends-on = ["vuln-sbom"] }
 
 # TIER 3: CI/CD & Build
 [tool.pixi.feature.quality-ci.dependencies]
-# Security Audit Tools
-pip-audit = ">=2.6.0"
-
 # CI Reporting
 coverage = ">=7.0.0"
 
@@ -222,6 +217,8 @@ dead-code = "vulture src/ --min-confidence 80"
 dead-code-all = "vulture src/ tests/ --min-confidence 60"
 
 # Static Analysis Suite
+# Dependency vulnerability scan runs in its own env: `pixi run -e audit vuln-scan`
+# (tasks cannot cross environments, so it is not a dependency here).
 static-analysis = { depends-on = ["security-scan", "dead-code"] }
 
 # Comprehensive Check
