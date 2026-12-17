@@ -3,6 +3,7 @@
 # Follows enterprise security standards and comprehensive quality validation
 
 default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
 
 repos:
   # Security and vulnerability scanning

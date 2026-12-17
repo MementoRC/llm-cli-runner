@@ -14,17 +14,17 @@ ignore:
   # libssh2-feedstock PR #61). Grype CPE-matches on version only. All are
   # client-side, reachable only over an SSH session; we open none
   # (libssh2 is pulled in via libcurl <- llama.cpp <- llama-cpp-python).
-  # location pins build _3 (grype can't match conda build strings): unpatched _0-_2 or a new _4+ resurfaces for re-review.
+  # location pins the exact build h1814cea_3 (the only one in pixi.lock; grype can't match conda build strings): any other build resurfaces for re-review.
   # review-by: 2027-03-16 (drop when libssh2 >1.11.1 ships)
-  - {vulnerability: CVE-2026-7598,  package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-*_3.json"}}
-  - {vulnerability: CVE-2026-55199, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-*_3.json"}}
-  - {vulnerability: CVE-2026-55200, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-*_3.json"}}
-  - {vulnerability: CVE-2026-58050, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-*_3.json"}}
-  - {vulnerability: CVE-2026-58051, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-*_3.json"}}
-  - {vulnerability: CVE-2026-66032, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-*_3.json"}}
-  - {vulnerability: CVE-2026-66033, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-*_3.json"}}
-  - {vulnerability: CVE-2026-66034, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-*_3.json"}}
-  - {vulnerability: CVE-2026-66035, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-*_3.json"}}
+  - {vulnerability: CVE-2026-7598,  package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-h1814cea_3.json"}}
+  - {vulnerability: CVE-2026-55199, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-h1814cea_3.json"}}
+  - {vulnerability: CVE-2026-55200, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-h1814cea_3.json"}}
+  - {vulnerability: CVE-2026-58050, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-h1814cea_3.json"}}
+  - {vulnerability: CVE-2026-58051, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-h1814cea_3.json"}}
+  - {vulnerability: CVE-2026-66032, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-h1814cea_3.json"}}
+  - {vulnerability: CVE-2026-66033, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-h1814cea_3.json"}}
+  - {vulnerability: CVE-2026-66034, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-h1814cea_3.json"}}
+  - {vulnerability: CVE-2026-66035, package: {name: libssh2, version: 1.11.1, location: "**/conda-meta/libssh2-1.11.1-h1814cea_3.json"}}
   # krb5: CVE-2007-3149 is a sudo<1.6.9 flaw (https://sudo.ws/alerts/kerberos5.html);
   # NVD lists unversioned mit:kerberos_5, so every krb5 matches. sudo is absent.
   # review-by: 2027-06-30

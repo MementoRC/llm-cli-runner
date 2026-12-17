@@ -122,8 +122,8 @@ syft = ">=1.57"
 grype = ">=0.122"
 
 [tool.pixi.feature.audit.tasks]
-# The target env (default) must be installed first: `pixi install -e default`
-vuln-sbom = "mkdir -p build/sbom && syft scan dir:.pixi/envs/default -o syft-json=build/sbom/syft.json"
+# The scanned env (default) is installed/synced by running its dev-setup task first.
+vuln-sbom = { cmd = "mkdir -p build/sbom && syft scan dir:.pixi/envs/default -o syft-json=build/sbom/syft.json", depends-on = [{ task = "dev-setup", environment = "default" }] }
 vuln-scan = { cmd = "grype sbom:build/sbom/syft.json --fail-on high --config .grype.yaml", depends-on = ["vuln-sbom"] }
 
 # TIER 3: CI/CD & Build

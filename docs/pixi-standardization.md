@@ -17,13 +17,18 @@ The project now uses a **tiered environment strategy** that provides memory-effi
 ### **Tier 2: Extended Quality & Security**
 - **Environment**: `quality-extended`
 - **Purpose**: Enhanced quality with security scanning
-- **Dependencies**: bandit, pip-audit, pre-commit, hypothesis
+- **Dependencies**: bandit, pre-commit, hypothesis
 - **Commands**: `security-scan`, `audit`, `static-analysis`
+
+### Dependency Audit
+- **Environment**: `audit` (dedicated, no default feature)
+- **Purpose**: Vulnerability scan of the installed default env with syft + grype
+- **Commands**: `pixi run -e audit vuln-scan` (runs `vuln-sbom` first; ignores live in `.grype.yaml`)
 
 ### **Tier 3: CI/CD & Build**
 - **Environment**: `ci`
 - **Purpose**: Optimized for continuous integration
-- **Dependencies**: build tools, coverage reporting, pip-audit
+- **Dependencies**: build tools, coverage reporting
 - **Commands**: `ci-test`, `ci-lint`, `build`, `clean`
 
 ### **Full Development**
