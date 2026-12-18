@@ -33,7 +33,14 @@ except ImportError:
 
 import structlog  # type: ignore[import-not-found]
 from cryptography.fernet import Fernet  # type: ignore[import-not-found]
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from mcp_server_llm_cli_runner.core.models import ProviderConfig as CoreProviderConfig
 from mcp_server_llm_cli_runner.utils.errors import ConfigurationError
@@ -67,6 +74,8 @@ class CacheConfig(BaseModel):
         ...     max_entries=1000
         ... )
     """
+
+    model_config = ConfigDict(validate_assignment=True)
 
     enabled: bool = Field(default=True, description="Whether caching is enabled")
     backend: Literal["memory", "redis", "file"] = Field(

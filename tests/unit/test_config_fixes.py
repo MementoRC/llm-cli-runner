@@ -438,6 +438,11 @@ class TestIssue31:
     def test_cache_default_accepted(self) -> None:
         assert CacheConfig().backend == "memory"
 
+    def test_cache_assigning_redis_backend_without_url_rejected(self) -> None:
+        cfg = CacheConfig()
+        with pytest.raises(PydanticValidationError, match="redis_url"):
+            cfg.backend = "redis"
+
 
 class TestListProviderEntries:
     def test_empty_provider_type_raises_configuration_error(
