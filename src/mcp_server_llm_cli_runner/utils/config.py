@@ -94,13 +94,12 @@ class CacheConfig(BaseModel):
         default=None, description="File cache path (if using file backend)"
     )
 
-    @field_validator("redis_url")
-    @classmethod
-    def validate_redis_url(cls, v: str | None, info) -> str | None:
-        """Validate Redis URL if using redis backend."""
-        if info.data.get("backend") == "redis" and not v:
+    @model_validator(mode="after")
+    def validate_redis_url(self) -> "CacheConfig":
+        """Require redis_url when using redis backend (also when it is omitted)."""
+        if self.backend == "redis" and not self.redis_url:
             raise ValueError("redis_url is required when using redis backend")
-        return v
+        return self
 
     @field_validator("file_path")
     @classmethod

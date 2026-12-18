@@ -8,8 +8,13 @@ import sys
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 
-from mcp_server_llm_cli_runner.utils.config import APIKeyManager, ConfigManager
+from mcp_server_llm_cli_runner.utils.config import (
+    APIKeyManager,
+    CacheConfig,
+    ConfigManager,
+)
 from mcp_server_llm_cli_runner.utils.errors import ConfigurationError, ValidationError
 
 _ENV_VARS = (
@@ -391,6 +396,47 @@ class TestPortAndReload:
         path.write_text("[server]\nport = 9200\n" + LLAMA_ONLY)
         manager.load_configuration()
         assert manager.get_server_config()["port"] == 9200
+
+
+class TestIssue31:
+    def test_load_configuration_returns_latest_cached_settings(
+        self, tmp_path: Path
+    ) -> None:
+        path_a = _write(tmp_path, "[server]\nport = 9100\n" + LLAMA_ONLY)
+        manager = ConfigManager(path_a)
+        manager.load_configuration()
+        assert manager.get_server_config()["port"] == 9100
+        path_b = tmp_path / "b.toml"
+        path_b.write_text("[server]\nport = 9200\n" + LLAMA_ONLY)
+        manager.config_path = str(path_b)
+        manager.load_configuration()
+        assert manager.get_server_config()["port"] == 9200
+
+    @pytest.mark.parametrize("port", ["0", "70000"])
+    def test_env_port_out_of_range_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, port: str
+    ) -> None:
+        monkeypatch.setenv("MCP_SERVER_PORT", port)
+        with pytest.raises(ValidationError):
+            ConfigManager(_write(tmp_path, LLAMA_ONLY)).get_server_config()
+
+    def test_env_port_in_range_accepted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MCP_SERVER_PORT", "8080")
+        server = ConfigManager(_write(tmp_path, LLAMA_ONLY)).get_server_config()
+        assert server["port"] == 8080
+
+    def test_cache_redis_without_url_rejected(self) -> None:
+        with pytest.raises(PydanticValidationError, match="redis_url"):
+            CacheConfig(backend="redis")
+
+    def test_cache_redis_with_url_accepted(self) -> None:
+        cfg = CacheConfig(backend="redis", redis_url="redis://localhost:6379/0")
+        assert cfg.redis_url == "redis://localhost:6379/0"
+
+    def test_cache_default_accepted(self) -> None:
+        assert CacheConfig().backend == "memory"
 
 
 class TestListProviderEntries:
