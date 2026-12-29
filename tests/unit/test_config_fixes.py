@@ -447,11 +447,14 @@ class TestIssue31:
         cfg = CacheConfig()
         before = cfg.model_dump()
         fields_before = set(cfg.model_fields_set)
+        held_ref = cfg.model_fields_set
         with pytest.raises(PydanticValidationError, match="redis_url"):
             cfg.backend = "redis"
         assert cfg.backend == "memory"
         assert cfg.model_dump() == before
         assert cfg.model_fields_set == fields_before
+        assert held_ref == fields_before
+        assert held_ref is cfg.model_fields_set
 
     def test_cache_rejected_redis_url_clear_preserves_state(self) -> None:
         url = "redis://localhost:6379/0"

@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import stat
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -44,6 +45,9 @@ from pydantic import (
 
 from mcp_server_llm_cli_runner.core.models import ProviderConfig as CoreProviderConfig
 from mcp_server_llm_cli_runner.utils.errors import ConfigurationError
+
+# Module-level (not per-instance) so CacheConfig stays copyable/picklable.
+_CACHE_ASSIGN_LOCK = threading.RLock()
 
 logger = structlog.get_logger(__name__)
 
@@ -112,14 +116,21 @@ class CacheConfig(BaseModel):
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Assign with validation; roll back to the prior state if rejected."""
-        values = self.__dict__.copy()
-        fields_set = set(self.__pydantic_fields_set__)
-        try:
-            super().__setattr__(name, value)
-        except ValidationError:
-            object.__setattr__(self, "__dict__", values)
-            object.__setattr__(self, "__pydantic_fields_set__", fields_set)
-            raise
+        # Serialize assignment + rollback so a rejected assignment cannot
+        # restore a stale snapshot over another thread's successful commit.
+        with _CACHE_ASSIGN_LOCK:
+            values = self.__dict__.copy()
+            live_fields_set = self.__pydantic_fields_set__
+            snapshot = set(live_fields_set)
+            try:
+                super().__setattr__(name, value)
+            except ValidationError:
+                object.__setattr__(self, "__dict__", values)
+                # Restore in place so references to model_fields_set stay valid.
+                live_fields_set.clear()
+                live_fields_set.update(snapshot)
+                object.__setattr__(self, "__pydantic_fields_set__", live_fields_set)
+                raise
 
     @field_validator("file_path")
     @classmethod
