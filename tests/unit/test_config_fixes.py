@@ -443,6 +443,31 @@ class TestIssue31:
         with pytest.raises(PydanticValidationError, match="redis_url"):
             cfg.backend = "redis"
 
+    def test_cache_rejected_backend_assignment_preserves_state(self) -> None:
+        cfg = CacheConfig()
+        before = cfg.model_dump()
+        fields_before = set(cfg.model_fields_set)
+        with pytest.raises(PydanticValidationError, match="redis_url"):
+            cfg.backend = "redis"
+        assert cfg.backend == "memory"
+        assert cfg.model_dump() == before
+        assert cfg.model_fields_set == fields_before
+
+    def test_cache_rejected_redis_url_clear_preserves_state(self) -> None:
+        url = "redis://localhost:6379/0"
+        cfg = CacheConfig(backend="redis", redis_url=url)
+        with pytest.raises(PydanticValidationError, match="redis_url"):
+            cfg.redis_url = None
+        assert cfg.redis_url == url
+        assert cfg.backend == "redis"
+
+    def test_cache_valid_assignment_still_applies(self) -> None:
+        cfg = CacheConfig()
+        cfg.redis_url = "redis://localhost:6379/0"
+        cfg.backend = "redis"
+        assert cfg.backend == "redis"
+        assert cfg.redis_url == "redis://localhost:6379/0"
+
 
 class TestListProviderEntries:
     def test_empty_provider_type_raises_configuration_error(

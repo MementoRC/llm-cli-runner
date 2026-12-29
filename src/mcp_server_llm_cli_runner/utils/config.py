@@ -110,6 +110,17 @@ class CacheConfig(BaseModel):
             raise ValueError("redis_url is required when using redis backend")
         return self
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Assign with validation; roll back to the prior state if rejected."""
+        values = self.__dict__.copy()
+        fields_set = set(self.__pydantic_fields_set__)
+        try:
+            super().__setattr__(name, value)
+        except ValidationError:
+            object.__setattr__(self, "__dict__", values)
+            object.__setattr__(self, "__pydantic_fields_set__", fields_set)
+            raise
+
     @field_validator("file_path")
     @classmethod
     def validate_file_path(cls, v: str | None, info) -> str | None:
