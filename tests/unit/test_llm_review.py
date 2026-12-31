@@ -253,9 +253,25 @@ class TestParsing:
         assert ok is False
         assert counts["high"] == 1
 
-    def test_hyphen_separator_accepted(self):
-        text = GOOD_REVIEW.replace("other — why — fix", "other - why - fix")
-        assert parse_review(text) == ({"high": 1, "med": 0, "low": 2}, True)
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "- [b.py:1] other - why - fix",  # hyphen is not the stated separator
+            "- [b.py:1] p - - - f",
+            "- [b.py:1] a — b — c — d",  # four fields
+            "- [b.py:1] a —— c",  # no spaces around the dash
+        ],
+    )
+    def test_non_prompt_separator_rejected(self, bad):
+        text = GOOD_REVIEW.replace("- [b.py:1] other — why — fix", bad)
+        counts, ok = parse_review(text)
+        assert ok is False
+        assert counts["low"] == 1
+
+    def test_em_dash_separator_in_prompt_matches_parser(self):
+        assert "- [path:line] problem — why it matters — suggested fix" in (
+            REVIEWER_SYSTEM_PROMPT
+        )
 
     def test_wrong_heading_order_not_ok(self):
         text = "## MED\n- none\n## HIGH\n- none\n## LOW\n- none\nSUMMARY: HIGH 0, MED 0, LOW 0"
@@ -322,6 +338,26 @@ class TestRedaction:
         assert "@" not in redact_emails(text)
         assert "redacted-email" in redact_emails(text)
         assert "[" not in redact_emails(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "ops!@example.org",
+            "a#b$c%d&e'f*g/h=i?j^k`l{m|n}o~p@example.org",
+            "`tick@example.org`",
+            "x.y!z@sub.example.org.",
+        ],
+    )
+    def test_full_atext_local_part_redacted(self, text):
+        out = redact_emails(text)
+        assert "@" not in out
+        assert "example.org" not in out
+        assert "redacted-email" in out
+
+    def test_long_atext_run_without_at_is_fast(self):
+        start = time.monotonic()
+        assert redact_emails("a." * 100_000) == "a." * 100_000
+        assert time.monotonic() - start < 2
 
     def test_redacted_path_still_parses(self):
         text = redact_emails(GOOD_REVIEW.replace("a.py:3", "bob@example.com:3"))
@@ -703,3 +739,148 @@ class TestNullArguments:
             _interface(ClaudeProvider()), _process(_success_json())
         )
         assert "error" not in result
+
+
+class TestParameterValidation:
+    async def test_missing_required_and_unknown_extra(self, managed):
+        managed[0].write_text("{}")
+        interface = _interface(ClaudeProvider())
+        with patch("asyncio.create_subprocess_exec") as mock_exec:
+            missing = await interface._llm_review(requirement="r")
+            unknown = await interface._llm_review(diff="d", requirement="r", bogus=1)
+            empty = await interface._llm_review()
+        for result in (missing, unknown, empty):
+            assert result["error_code"] == "INVALID_INPUT"
+            assert "isolation_warning" in result
+        assert "diff" in missing["error"]
+        assert "bogus" in unknown["error"]
+        mock_exec.assert_not_called()
+        interface.manager.get_provider.assert_not_called()
+
+    async def test_through_execute_tool(self, managed):
+        managed[0].write_text("{}")
+        interface = _interface(ClaudeProvider())
+        async with Client(interface.app) as client:
+            res = await client.call_tool(
+                "execute_tool",
+                {"tool_name": "llm_review", "parameters": {"diff": "d", "x": None}},
+            )
+        envelope = res.data
+        assert envelope["status"] == "success"
+        assert envelope["result"]["error_code"] == "INVALID_INPUT"
+        assert "isolation_warning" in envelope["result"]
+
+
+class TestIsolationWarningOrder:
+    async def test_warning_computed_before_launch_and_attached(self):
+        events: list[str] = []
+
+        def warn() -> str:
+            events.append("warning")
+            return "captured-warning"
+
+        def spawn(*_a, **_k):
+            events.append("spawn")
+            return _process(_success_json())
+
+        interface = _interface(ClaudeProvider())
+        with (
+            patch.object(lmi, "_isolation_warning", warn),
+            patch("asyncio.create_subprocess_exec", side_effect=spawn),
+        ):
+            result = await interface._llm_review(diff="-a\n+b", requirement="r")
+        assert events == ["warning", "spawn"]
+        assert result["isolation_warning"] == "captured-warning"
+
+
+class TestCodexProviderFixes:
+    async def test_pipe_error_after_spawn_is_not_retried(self):
+        provider = ClaudeProvider(max_retries=3, retry_delay=0)
+        process = _process("")
+        process.communicate.side_effect = BrokenPipeError("pipe")
+        with patch("asyncio.create_subprocess_exec", return_value=process) as spawn:
+            with pytest.raises(ProviderError):
+                await provider.generate(LLMRequest(prompt="hi"))
+        assert spawn.call_count == 1
+
+    async def test_spawn_oserror_is_still_retried(self):
+        provider = ClaudeProvider(max_retries=3, retry_delay=0)
+        with patch(
+            "asyncio.create_subprocess_exec",
+            side_effect=[OSError("EAGAIN"), _process(_success_json())],
+        ) as spawn:
+            await provider.generate(LLMRequest(prompt="hi"))
+        assert spawn.call_count == 2
+
+    async def test_cancel_during_reap_reraises(self, monkeypatch):
+        monkeypatch.setattr(claude_mod, "REAP_TIMEOUT", 0.3)
+
+        async def hang(*_a, **_k):
+            await asyncio.sleep(3600)
+
+        process = AsyncMock()
+        process.wait.side_effect = hang
+        process.kill = Mock()
+        task = asyncio.ensure_future(ClaudeProvider._kill_process(process))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def test_timeout_reap_without_cancel_returns_normally(self, monkeypatch):
+        monkeypatch.setattr(claude_mod, "REAP_TIMEOUT", 0.05)
+
+        async def hang(*_a, **_k):
+            await asyncio.sleep(3600)
+
+        process = AsyncMock()
+        process.wait.side_effect = hang
+        process.kill = Mock()
+        await ClaudeProvider._kill_process(process)
+
+    def test_signal_group_without_killpg_is_safe(self, monkeypatch):
+        monkeypatch.delattr(claude_mod.os, "killpg")
+        process = Mock()
+        process.pid = 4242
+        ClaudeProvider._signal_group(process, signal.SIGKILL)  # no AttributeError
+
+    async def test_wrapped_configuration_error_maps_to_configuration_error(self):
+        payload = json.dumps({"is_error": True, "result": "Not logged in"})
+        proc = _process("")
+        proc.communicate.return_value = (payload.encode(), b"")
+        proc.returncode = 1
+        result, _ = await _review(_interface(ClaudeProvider()), proc)
+        assert result == {
+            "error": "claude authentication or configuration failed",
+            "error_code": "CONFIGURATION_ERROR",
+        }
+
+    def test_public_error_walks_cause_chain(self):
+        from mcp_server_llm_cli_runner.core.errors import (
+            ConfigurationError,
+            RateLimitError,
+        )
+        from mcp_server_llm_cli_runner.review import public_error
+
+        wrapped = ProviderError("wrap", provider="claude")
+        wrapped.__cause__ = ConfigurationError("auth")
+        assert public_error(wrapped)[0] == "CONFIGURATION_ERROR"
+        limited = ProviderError("wrap", provider="claude")
+        limited.__cause__ = RateLimitError("rl", provider="claude", retry_after=60)
+        assert public_error(limited)[0] == "RATE_LIMITED"
+
+    async def test_review_path_provider_logs_are_redacted(self):
+        stderr = b"boom for dave@example.org"
+        with patch.object(claude_mod, "logger") as log:
+            await _review(_interface(ClaudeProvider()), _failing_process(stderr))
+        logged = repr(log.mock_calls)
+        assert "dave@example.org" not in logged
+        assert "redacted-email" in logged
+
+    async def test_llm_complete_provider_logs_unchanged(self):
+        proc = _failing_process(b"boom for dave@example.org")
+        with patch.object(claude_mod, "logger") as log:
+            with patch("asyncio.create_subprocess_exec", return_value=proc):
+                with pytest.raises(ProviderError):
+                    await ClaudeProvider().generate(LLMRequest(prompt="hi"))
+        assert "dave@example.org" in repr(log.mock_calls)

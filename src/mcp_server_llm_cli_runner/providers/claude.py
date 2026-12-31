@@ -46,6 +46,7 @@ from mcp_server_llm_cli_runner.core.models import (
 from mcp_server_llm_cli_runner.providers.base import LLMProvider, ProviderCapabilities
 from mcp_server_llm_cli_runner.providers.quota import QuotaManager, SimpleMetrics
 from mcp_server_llm_cli_runner.utils.logging import get_logger
+from mcp_server_llm_cli_runner.utils.redaction import redact_emails
 
 logger = get_logger(__name__)
 
@@ -363,25 +364,47 @@ class ClaudeProvider(LLMProvider):
         except RateLimitError:
             raise
         except ProviderError as e:
+            # Review requests redact emails from everything the provider logs.
+            redact = getattr(request, "redact_logs", False)
+            shown = redact_emails(str(e)) if redact else str(e)
             self.metrics.record_request(
                 response_time=time.time() - start_time,
                 token_count=0,
                 cost=0.0,
-                error=str(e),
+                error=shown,
             )
             self._record_usage(False, time.time() - start_time, 0, 0.0)
-            logger.error(f"claude generation failed: {e}", error=e, model=request.model)
+            if redact:
+                logger.error(
+                    f"claude generation failed: {shown}",
+                    error=shown,
+                    model=request.model,
+                )
+            else:
+                logger.error(
+                    f"claude generation failed: {e}", error=e, model=request.model
+                )
             raise
         except Exception as e:
+            redact = getattr(request, "redact_logs", False)
+            shown = redact_emails(str(e)) if redact else str(e)
             self.metrics.record_request(
                 response_time=time.time() - start_time,
                 token_count=0,
                 cost=0.0,
-                error=str(e),
+                error=shown,
             )
             self._record_usage(False, time.time() - start_time, 0, 0.0)
             error_msg = f"claude generation failed: {e}"
-            logger.exception(error_msg, error=e, model=request.model)
+            if redact:
+                # No traceback: exc_info would carry the unredacted message.
+                logger.error(
+                    f"claude generation failed: {shown}",
+                    error=shown,
+                    model=request.model,
+                )
+            else:
+                logger.exception(error_msg, error=e, model=request.model)
             raise ProviderError(error_msg, provider=self.name) from e
 
     async def stream_generate(self, request: LLMRequest) -> list[StreamingResponse]:
@@ -490,6 +513,7 @@ class ClaudeProvider(LLMProvider):
         waiter = asyncio.ensure_future(process.wait())
         loop = asyncio.get_running_loop()
         deadline = loop.time() + REAP_TIMEOUT
+        cancelled = False
         while not waiter.done():
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -498,18 +522,23 @@ class ClaudeProvider(LLMProvider):
             try:
                 await asyncio.wait({waiter}, timeout=remaining)
             except asyncio.CancelledError:
+                cancelled = True
                 continue
             except Exception:
                 break
+        if cancelled:
+            # Reaped (or bounded out); the cancellation must still propagate.
+            raise asyncio.CancelledError
 
     @staticmethod
     def _signal_group(process: "asyncio.subprocess.Process", sig: int) -> None:
         """Signal the child's whole process group (it leads its own session)."""
         pid = process.pid
-        if not isinstance(pid, int) or pid <= 1:
+        killpg = getattr(os, "killpg", None)  # absent on Windows: fall back
+        if killpg is None or not isinstance(pid, int) or pid <= 1:
             return
         try:
-            os.killpg(pid, sig)
+            killpg(pid, sig)
         except OSError:
             pass  # already gone, or not ours to signal
 
@@ -663,15 +692,23 @@ class ClaudeProvider(LLMProvider):
         deadline = loop.time() + effective_timeout
         with tempfile.TemporaryDirectory(prefix="llm-cli-runner-claude-") as workdir:
             try:
-                if timeout is None:
-                    process = await self._spawn(cmd, workdir)
-                    remaining = effective_timeout
-                else:
-                    # Explicit override: one deadline covers spawn + communicate.
-                    process = await asyncio.wait_for(
-                        self._spawn(cmd, workdir), timeout=effective_timeout
-                    )
-                    remaining = max(deadline - loop.time(), 0.001)
+                try:
+                    if timeout is None:
+                        process = await self._spawn(cmd, workdir)
+                        remaining = effective_timeout
+                    else:
+                        # Explicit override: one deadline covers spawn + communicate.
+                        process = await asyncio.wait_for(
+                            self._spawn(cmd, workdir), timeout=effective_timeout
+                        )
+                        remaining = max(deadline - loop.time(), 0.001)
+                except (TimeoutError, FileNotFoundError):
+                    raise
+                except OSError as e:
+                    # Only a failed spawn (nothing received input) is retryable.
+                    raise _TransientError(
+                        f"claude process spawn failed: {e}", provider="claude"
+                    ) from e
                 stdout, stderr = await self._communicate(
                     process,
                     timeout=remaining,
@@ -685,10 +722,6 @@ class ClaudeProvider(LLMProvider):
                 ) from None
             except FileNotFoundError:
                 raise
-            except OSError as e:
-                raise _TransientError(
-                    f"claude process spawn failed: {e}", provider="claude"
-                ) from e
 
         assert process is not None  # noqa: S101 - narrowing for the type checker
         stdout_text = stdout.decode("utf-8", errors="replace") if stdout else ""
@@ -783,9 +816,12 @@ class ClaudeProvider(LLMProvider):
                         f"(no time left to retry): {last_error}",
                         provider="claude",
                     )
+                retry_error = str(last_error)
+                if getattr(request, "redact_logs", False):
+                    retry_error = redact_emails(retry_error)
                 logger.warning(
                     f"claude attempt {attempt + 1} failed, retrying in {wait_time}s",
-                    error=str(last_error),
+                    error=retry_error,
                 )
                 await asyncio.sleep(wait_time)
 

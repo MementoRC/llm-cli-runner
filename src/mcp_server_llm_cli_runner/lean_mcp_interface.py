@@ -96,6 +96,28 @@ def _isolation_warning() -> str | None:
 _REVIEW_METADATA_KEYS = ("model", "usage", "total_cost_usd")
 
 
+_REVIEW_REQUIRED = ("diff", "requirement")
+_REVIEW_PARAMS = (
+    *_REVIEW_REQUIRED,
+    "tests",
+    "context",
+    "model",
+    "effort",
+    "timeout_seconds",
+)
+
+
+def _check_review_params(params: dict[str, Any]) -> tuple[str, str] | None:
+    """Reject missing required and unknown llm_review parameters (names only)."""
+    missing = [name for name in _REVIEW_REQUIRED if name not in params]
+    if missing:
+        return "INVALID_INPUT", f"missing required parameter(s): {', '.join(missing)}"
+    unknown = sorted(str(name) for name in params if name not in _REVIEW_PARAMS)
+    if unknown:
+        return "INVALID_INPUT", f"unknown parameter(s): {', '.join(unknown)}"
+    return None
+
+
 def _check_review_args(
     diff: object,
     requirement: object,
@@ -658,26 +680,29 @@ class LeanMCPInterface:
                 error_result["attempts"] = retry_attempts
             return error_result
 
-    async def _llm_review(
-        self,
-        diff: str,
-        requirement: str,
-        tests: str = "",
-        context: str = "",
-        model: str = DEFAULT_REVIEW_MODEL,
-        effort: str = "",
-        timeout_seconds: int = DEFAULT_REVIEW_TIMEOUT_S,
-    ) -> dict[str, Any]:
+    async def _llm_review(self, **params: Any) -> dict[str, Any]:
         """Review a diff with the claude provider (explicit, no routing/fallback).
 
-        An explicit null for any argument is INVALID_INPUT; omitted optional
+        Parameters are validated here, before binding: a missing required, an
+        unknown or an explicit-null argument is INVALID_INPUT; omitted optional
         arguments use their defaults. The result carries ``isolation_warning``
-        (on every path) when managed Claude Code settings are present.
+        (on every path) when managed Claude Code settings are present; it is
+        computed BEFORE Claude is launched.
         """
-        result = await self._review_impl(
-            diff, requirement, tests, context, model, effort, timeout_seconds
-        )
         warning = _isolation_warning()
+        invalid = _check_review_params(params)
+        if invalid is not None:
+            result: dict[str, Any] = {"error": invalid[1], "error_code": invalid[0]}
+        else:
+            result = await self._review_impl(
+                params["diff"],
+                params["requirement"],
+                params.get("tests", ""),
+                params.get("context", ""),
+                params.get("model", DEFAULT_REVIEW_MODEL),
+                params.get("effort", ""),
+                params.get("timeout_seconds", DEFAULT_REVIEW_TIMEOUT_S),
+            )
         if warning:
             result["isolation_warning"] = warning
         return result

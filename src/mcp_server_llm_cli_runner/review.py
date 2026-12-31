@@ -8,11 +8,13 @@ Known limits (documented, not fixed):
 - Account identifiers other than emails are not scrubbed from findings.
 - A descendant that leaves the process group can hold the pipes open past the
   bounded reap.
+- A stalled spawn inside its shielded step can outlive the deadline.
 """
 
 import re
 import secrets
 from dataclasses import dataclass
+from typing import ClassVar
 
 from pydantic import Field
 
@@ -65,6 +67,9 @@ SUMMARY: HIGH <n>, MED <n>, LOW <n>
 class ReviewLLMRequest(LLMRequest):
     """LLMRequest with limits sized for whole diffs (llm_complete is unaffected)."""
 
+    # The provider redacts emails from its own log lines for this request type.
+    redact_logs: ClassVar[bool] = True
+
     prompt: str = Field(
         ..., min_length=1, max_length=MAX_REVIEW_INPUT_CHARS + _PROMPT_OVERHEAD_CHARS
     )
@@ -101,12 +106,22 @@ def public_error(exc: BaseException) -> tuple[str, str]:
 
     The detailed text (which can echo CLI stderr) is never returned to callers.
     """
-    if isinstance(exc, ProviderTimeoutError):
-        return "TIMEOUT", "review timed out"
-    if isinstance(exc, RateLimitError):
-        return "RATE_LIMITED", "claude rate limit reached"
-    if isinstance(exc, ConfigurationError):
-        return "CONFIGURATION_ERROR", "claude authentication or configuration failed"
+    # generate() may wrap the real failure; classify the whole cause chain.
+    chain: list[BaseException] = []
+    cause: BaseException | None = exc
+    while cause is not None and cause not in chain and len(chain) < 8:
+        chain.append(cause)
+        cause = cause.__cause__
+    for err in chain:
+        if isinstance(err, ProviderTimeoutError):
+            return "TIMEOUT", "review timed out"
+        if isinstance(err, RateLimitError):
+            return "RATE_LIMITED", "claude rate limit reached"
+        if isinstance(err, ConfigurationError):
+            return (
+                "CONFIGURATION_ERROR",
+                "claude authentication or configuration failed",
+            )
     if isinstance(exc, ProviderError):
         if getattr(exc, "error_code", None) == "PROVIDER_UNAVAILABLE":
             return "PROVIDER_UNAVAILABLE", "claude provider unavailable"
@@ -147,10 +162,20 @@ _SUMMARY_RE = re.compile(
     r"SUMMARY: HIGH (\d{1,4}), MED (\d{1,4}), LOW (\d{1,4})", re.ASCII
 )
 _HEADING_RE = re.compile(r"## (HIGH|MED|LOW)")
-_SEP = r"(?:\s*—\s*|\s+-\s+)"
-_FINDING_RE = re.compile(
-    rf"- \[[^\]\s][^\]]*:\d+\] [^\s—].*?{_SEP}[^\s—].*?{_SEP}[^\s—].*"
-)
+_SEP = " — "  # exactly the separator REVIEWER_SYSTEM_PROMPT states
+_FINDING_RE = re.compile(r"- \[[^\]\s][^\]]*:\d+\] (.*)")
+_FINDING_FIELDS = 3  # problem, why, fix
+
+
+def _is_finding(line: str) -> bool:
+    """True for ``- [path:line] problem — why — fix`` with three non-empty fields."""
+    match = _FINDING_RE.fullmatch(line)
+    if match is None:
+        return False
+    fields = match[1].split(_SEP)
+    return len(fields) == _FINDING_FIELDS and all(f.strip() for f in fields)
+
+
 _MAX_FINDING_CHARS = 2000
 _SEVERITIES = ("high", "med", "low")
 
@@ -160,9 +185,7 @@ def _section_count(lines: list[str]) -> tuple[int, bool]:
     if lines == ["- none"]:
         return 0, True
     findings = [
-        line
-        for line in lines
-        if len(line) <= _MAX_FINDING_CHARS and _FINDING_RE.fullmatch(line)
+        line for line in lines if len(line) <= _MAX_FINDING_CHARS and _is_finding(line)
     ]
     return len(findings), bool(lines) and len(findings) == len(lines)
 
