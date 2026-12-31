@@ -669,6 +669,13 @@ class LeanMCPInterface:
                 )
                 raise
 
+            finally:
+                # Also covers cancellation (BaseException), which the handlers
+                # above do not catch. asyncio.wait never raises the task's own
+                # CancelledError, so an outer cancellation still propagates.
+                heartbeat_task.cancel()
+                await asyncio.wait({heartbeat_task})
+
         except Exception as e:
             logger.error(f"Error in llm_complete: {e}")
             error_result = {"error": str(e)}
