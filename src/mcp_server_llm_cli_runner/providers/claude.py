@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import tempfile
 import time
 from collections.abc import AsyncGenerator
@@ -70,6 +71,14 @@ _AUTH_MARKERS = (
 )
 _RATE_LIMIT_MARKERS = ("rate limit", "usage limit", "limit reached", "quota", "429")
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]*")
+MODEL_NAME_RE = _MODEL_RE
+MAX_MODEL_NAME_LEN = 100
+TERMINATE_GRACE = 2.0  # seconds between SIGTERM and SIGKILL on timeout
+REAP_TIMEOUT = 5.0  # max seconds to wait for a killed child to be reaped
+
+
+class ProviderTimeoutError(ProviderError):
+    """The request exceeded its timeout (same message/code as a plain ProviderError)."""
 
 
 class _TransientError(ProviderError):
@@ -283,7 +292,11 @@ class ClaudeProvider(LLMProvider):
             )
             max_tokens = min(request.max_tokens or self.max_tokens, self.max_tokens)
 
-            cmd = self._build_command(model=model, system_prompt=request.system_prompt)
+            cmd = self._build_command(
+                model=model,
+                system_prompt=request.system_prompt,
+                effort=request.effort,
+            )
 
             # Atomically reserve quota; retries share this single reservation
             token = self._reserve_quota_or_raise()
@@ -454,6 +467,12 @@ class ClaudeProvider(LLMProvider):
         if request.temperature is not None and not 0 <= request.temperature <= 1:
             raise ValueError("temperature must be between 0 and 1")
 
+        if request.effort is not None and request.effort not in VALID_EFFORTS:
+            raise ValueError(
+                f"Invalid claude effort '{request.effort}'. "
+                f"Valid: {', '.join(VALID_EFFORTS)}"
+            )
+
     @staticmethod
     async def _kill_process(
         process: "asyncio.subprocess.Process | None",
@@ -461,19 +480,53 @@ class ClaudeProvider(LLMProvider):
         """Kill and reap a subprocess, tolerating unbound or already-exited ones."""
         if process is None:
             return
+        ClaudeProvider._signal_group(process, signal.SIGKILL)
         try:
             process.kill()
         except ProcessLookupError:
             pass
-        # Shield the reap so a second cancellation cannot leave a zombie child.
+        # Bounded reap: a descendant holding a pipe open must not block forever.
+        # A second cancellation is absorbed so it cannot leave a zombie child.
         waiter = asyncio.ensure_future(process.wait())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + REAP_TIMEOUT
         while not waiter.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                waiter.cancel()
+                break
             try:
-                await asyncio.shield(waiter)
+                await asyncio.wait({waiter}, timeout=remaining)
             except asyncio.CancelledError:
                 continue
             except Exception:
                 break
+
+    @staticmethod
+    def _signal_group(process: "asyncio.subprocess.Process", sig: int) -> None:
+        """Signal the child's whole process group (it leads its own session)."""
+        pid = process.pid
+        if not isinstance(pid, int) or pid <= 1:
+            return
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            pass  # already gone, or not ours to signal
+
+    @staticmethod
+    async def _terminate_group(process: "asyncio.subprocess.Process | None") -> None:
+        """SIGTERM the group, wait a short grace period, then SIGKILL and reap."""
+        if process is None:
+            return
+        ClaudeProvider._signal_group(process, signal.SIGTERM)
+        try:
+            await asyncio.wait_for(process.wait(), timeout=TERMINATE_GRACE)
+        except Exception:  # includes TimeoutError: grace expired, escalate
+            pass
+        finally:
+            # Also runs on cancellation during the grace period, then the
+            # CancelledError keeps propagating.
+            await ClaudeProvider._kill_process(process)
 
     async def _communicate(
         self,
@@ -576,6 +629,7 @@ class ClaudeProvider(LLMProvider):
                 stderr=asyncio.subprocess.PIPE,
                 cwd=workdir,
                 env=self._child_env(),
+                start_new_session=True,
             )
         )
         try:
@@ -592,24 +646,41 @@ class ClaudeProvider(LLMProvider):
                 await self._kill_process(spawn.result())
             raise
 
-    async def _run_once(self, cmd: list[str], prompt: str) -> dict[str, Any]:
+    async def _run_once(
+        self, cmd: list[str], prompt: str, timeout: float | None = None
+    ) -> dict[str, Any]:
         """Run one isolated CLI invocation and return the normalized result.
+
+        ``timeout`` overrides the provider default for this call.
 
         Raises:
             ProviderError / ConfigurationError / RateLimitError on any failure.
 
         """
         process: asyncio.subprocess.Process | None = None
+        effective_timeout = self.timeout if timeout is None else timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + effective_timeout
         with tempfile.TemporaryDirectory(prefix="llm-cli-runner-claude-") as workdir:
             try:
-                process = await self._spawn(cmd, workdir)
+                if timeout is None:
+                    process = await self._spawn(cmd, workdir)
+                    remaining = effective_timeout
+                else:
+                    # Explicit override: one deadline covers spawn + communicate.
+                    process = await asyncio.wait_for(
+                        self._spawn(cmd, workdir), timeout=effective_timeout
+                    )
+                    remaining = max(deadline - loop.time(), 0.001)
                 stdout, stderr = await self._communicate(
-                    process, input_data=prompt.encode("utf-8")
+                    process,
+                    timeout=remaining,
+                    input_data=prompt.encode("utf-8"),
                 )
             except TimeoutError:  # must precede OSError (its base class)
-                await self._kill_process(process)
-                raise ProviderError(
-                    f"claude request timed out after {self.timeout}s",
+                await self._terminate_group(process)
+                raise ProviderTimeoutError(
+                    f"claude request timed out after {effective_timeout}s",
                     provider="claude",
                 ) from None
             except FileNotFoundError:
@@ -651,10 +722,29 @@ class ClaudeProvider(LLMProvider):
         last_error: ProviderError | None = None
         retry_attempts_log: list[dict[str, Any]] = []
 
+        # An explicit timeout_seconds is ONE monotonic deadline for the whole
+        # request (spawn, communicate, retries and backoff). Without it, the
+        # provider default applies per attempt as before.
+        loop = asyncio.get_running_loop()
+        deadline = (
+            loop.time() + request.timeout_seconds
+            if request.timeout_seconds is not None
+            else None
+        )
+
         for attempt in range(self.retry_attempts):
             attempt_start = time.time()
             try:
-                result = await self._run_once(cmd, request.prompt)
+                if deadline is None:
+                    result = await self._run_once(cmd, request.prompt)
+                else:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise ProviderTimeoutError(
+                            f"claude request timed out after {request.timeout_seconds}s",
+                            provider="claude",
+                        )
+                    result = await self._run_once(cmd, request.prompt, remaining)
                 if retry_attempts_log:
                     result["retry_attempts"] = retry_attempts_log
                 return result
@@ -687,6 +777,12 @@ class ClaudeProvider(LLMProvider):
             )
             if attempt < self.retry_attempts - 1:
                 wait_time = self.retry_delay * (2**attempt)
+                if deadline is not None and wait_time >= deadline - loop.time():
+                    raise ProviderTimeoutError(
+                        f"claude request timed out after {request.timeout_seconds}s "
+                        f"(no time left to retry): {last_error}",
+                        provider="claude",
+                    )
                 logger.warning(
                     f"claude attempt {attempt + 1} failed, retrying in {wait_time}s",
                     error=str(last_error),

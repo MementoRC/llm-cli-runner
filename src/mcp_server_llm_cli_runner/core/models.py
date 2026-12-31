@@ -147,6 +147,8 @@ class LLMRequest(BaseModel):
         max_tokens: Maximum tokens in response
         temperature: Sampling temperature (0.0-1.0)
         system_prompt: Optional system prompt for context
+        effort: Optional reasoning effort (claude provider only)
+        timeout_seconds: Optional per-request timeout override (claude provider only)
         metadata: Additional provider-specific parameters
 
     Example:
@@ -166,6 +168,8 @@ class LLMRequest(BaseModel):
     max_tokens: int = Field(default=1000, ge=1, le=8000)
     temperature: float = Field(default=0.7, ge=0.0, le=1.0)
     system_prompt: str | None = Field(None, max_length=2000)
+    effort: str | None = None
+    timeout_seconds: int | None = Field(default=None, ge=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("metadata")

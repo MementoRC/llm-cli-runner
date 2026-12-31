@@ -15,6 +15,7 @@ import logging
 import warnings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastmcp import FastMCP
@@ -24,7 +25,26 @@ from mcp_server_llm_cli_runner.core.models import (
     map_legacy_model,
     resolve_provider_name,
 )
+from mcp_server_llm_cli_runner.providers.claude import (
+    MAX_MODEL_NAME_LEN,
+    MODEL_NAME_RE,
+    VALID_EFFORTS,
+)
 from mcp_server_llm_cli_runner.providers.manager import ProviderManager
+from mcp_server_llm_cli_runner.review import (
+    DEFAULT_REVIEW_MODEL,
+    DEFAULT_REVIEW_TIMEOUT_S,
+    MAX_REVIEW_TIMEOUT_S,
+    MIN_REVIEW_TIMEOUT_S,
+    REVIEWER_SYSTEM_PROMPT,
+    ReviewInput,
+    ReviewLLMRequest,
+    build_review_prompt,
+    parse_review,
+    public_error,
+    validate_review_input,
+)
+from mcp_server_llm_cli_runner.utils.redaction import redact_emails
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +66,83 @@ def _warn_gemini_deprecated() -> None:
     _deprecation_warned = True
     logger.warning(_DEPRECATION_MESSAGE)
     warnings.warn(_DEPRECATION_MESSAGE, DeprecationWarning, stacklevel=3)
+
+
+# Claude Code managed settings (Linux; https://code.claude.com/docs/en/managed-settings).
+# Managed hooks still run under --safe-mode.
+MANAGED_SETTINGS_PATH = Path("/etc/claude-code/managed-settings.json")
+MANAGED_SETTINGS_DROPIN_DIR = Path("/etc/claude-code/managed-settings.d")
+
+
+def _isolation_warning() -> str | None:
+    """Warn when managed settings (file or *.json drop-ins) may run hooks."""
+    try:
+        found = MANAGED_SETTINGS_PATH.exists() or (
+            MANAGED_SETTINGS_DROPIN_DIR.is_dir()
+            and any(MANAGED_SETTINGS_DROPIN_DIR.glob("*.json"))
+        )
+    except OSError:
+        return None
+    if not found:
+        return None
+    return (
+        f"managed Claude Code settings present ({MANAGED_SETTINGS_PATH} or "
+        f"{MANAGED_SETTINGS_DROPIN_DIR}/*.json); managed hooks may still run "
+        "under --safe-mode"
+    )
+
+
+# Response metadata keys llm_review may return (session_id etc. are dropped).
+_REVIEW_METADATA_KEYS = ("model", "usage", "total_cost_usd")
+
+
+def _check_review_args(
+    diff: object,
+    requirement: object,
+    tests: object,
+    context: object,
+    model: object,
+    effort: object,
+    timeout_seconds: object,
+) -> tuple[str, str] | None:
+    """Validate llm_review argument types and model name; (code, message) or None."""
+    for name, value in (("diff", diff), ("requirement", requirement)):
+        if not isinstance(value, str):
+            return "INVALID_INPUT", f"{name} must be a string"
+    for name, value in (
+        ("tests", tests),
+        ("context", context),
+        ("model", model),
+        ("effort", effort),
+    ):
+        if not isinstance(value, str):  # an explicit null is rejected too
+            return "INVALID_INPUT", f"{name} must be a string (null is not allowed)"
+    if not isinstance(model, str) or not isinstance(effort, str):
+        return "INVALID_INPUT", "model and effort must be strings"  # narrowing
+    if effort and effort not in VALID_EFFORTS:
+        return (
+            "INVALID_INPUT",
+            f"effort must be one of: {', '.join(VALID_EFFORTS)}",
+        )
+    if model and (
+        len(model) > MAX_MODEL_NAME_LEN or not MODEL_NAME_RE.fullmatch(model)
+    ):
+        return (
+            "INVALID_INPUT",
+            f"model must match {MODEL_NAME_RE.pattern} and be at most "
+            f"{MAX_MODEL_NAME_LEN} chars",
+        )
+    if (
+        not isinstance(timeout_seconds, int)
+        or isinstance(timeout_seconds, bool)
+        or not MIN_REVIEW_TIMEOUT_S <= timeout_seconds <= MAX_REVIEW_TIMEOUT_S
+    ):
+        return (
+            "INVALID_INPUT",
+            f"timeout_seconds must be an integer {MIN_REVIEW_TIMEOUT_S}-"
+            f"{MAX_REVIEW_TIMEOUT_S}",
+        )
+    return None
 
 
 class LeanMCPInterface:
@@ -251,6 +348,58 @@ class LeanMCPInterface:
                     "temperature": 0.3,
                     "max_tokens": 500,
                 },
+            ],
+        }
+
+        # Context-free review tool (claude provider only, prompt-only)
+        registry["llm_review"] = {
+            "implementation": self._llm_review,
+            "description": "Context-free diff review by the isolated claude provider (no tools); returns severity-ranked findings (HIGH/MED/LOW) with counts",
+            "domain": "llm",
+            "complexity": "focused",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "diff": {
+                        "type": "string",
+                        "description": "Unified diff to review",
+                    },
+                    "requirement": {
+                        "type": "string",
+                        "description": "What the change is supposed to do",
+                    },
+                    "tests": {
+                        "type": "string",
+                        "description": "Test code and/or test results",
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Extra file excerpts",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "claude model alias or name",
+                        "default": DEFAULT_REVIEW_MODEL,
+                    },
+                    "effort": {
+                        "type": "string",
+                        "description": "Reasoning effort (low, medium, high, xhigh, max)",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "Timeout for the review in seconds",
+                        "default": DEFAULT_REVIEW_TIMEOUT_S,
+                        "minimum": MIN_REVIEW_TIMEOUT_S,
+                        "maximum": MAX_REVIEW_TIMEOUT_S,
+                    },
+                },
+                "required": ["diff", "requirement"],
+            },
+            "examples": [
+                {
+                    "diff": "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n",
+                    "requirement": "Change the default x to 2",
+                }
             ],
         }
 
@@ -509,6 +658,94 @@ class LeanMCPInterface:
                 error_result["attempts"] = retry_attempts
             return error_result
 
+    async def _llm_review(
+        self,
+        diff: str,
+        requirement: str,
+        tests: str = "",
+        context: str = "",
+        model: str = DEFAULT_REVIEW_MODEL,
+        effort: str = "",
+        timeout_seconds: int = DEFAULT_REVIEW_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        """Review a diff with the claude provider (explicit, no routing/fallback).
+
+        An explicit null for any argument is INVALID_INPUT; omitted optional
+        arguments use their defaults. The result carries ``isolation_warning``
+        (on every path) when managed Claude Code settings are present.
+        """
+        result = await self._review_impl(
+            diff, requirement, tests, context, model, effort, timeout_seconds
+        )
+        warning = _isolation_warning()
+        if warning:
+            result["isolation_warning"] = warning
+        return result
+
+    async def _review_impl(
+        self,
+        diff: str,
+        requirement: str,
+        tests: str,
+        context: str,
+        model: str,
+        effort: str,
+        timeout_seconds: int,
+    ) -> dict[str, Any]:
+        invalid = _check_review_args(
+            diff, requirement, tests, context, model, effort, timeout_seconds
+        )
+        if invalid is None:
+            invalid = validate_review_input(
+                ReviewInput(diff, requirement, tests, context)
+            )
+        if invalid is not None:
+            return {"error": invalid[1], "error_code": invalid[0]}
+        inp = ReviewInput(diff, requirement, tests, context)
+
+        provider = self.manager.get_provider("claude")
+        if provider is None:
+            return {
+                "error": "claude provider not initialized or not available",
+                "error_code": "PROVIDER_UNAVAILABLE",
+            }
+
+        try:
+            request = ReviewLLMRequest(
+                prompt=build_review_prompt(inp),
+                provider="claude",
+                model=model or DEFAULT_REVIEW_MODEL,
+                system_prompt=REVIEWER_SYSTEM_PROMPT,
+                effort=effort or None,
+                timeout_seconds=timeout_seconds,
+            )
+            response = await provider.generate(request)
+        except Exception as e:
+            # Detailed text (may echo CLI stderr) goes only to the redacted log.
+            logger.error(f"Error in llm_review: {redact_emails(str(e))}")
+            code, message = public_error(e)
+            return {"error": message, "error_code": code}
+
+        review_text = redact_emails(response.content)
+        counts, format_ok = parse_review(review_text)
+        result: dict[str, Any] = {
+            "provider": "claude",
+            "model": response.model,
+            "review": review_text,
+            "counts": counts,
+            "format_ok": format_ok,
+            "success": response.success,
+            "tokens_used": response.tokens_used,
+            "cost": response.cost,
+            "response_time_ms": response.response_time_ms,
+            "metadata": {
+                key: response.metadata[key]
+                for key in _REVIEW_METADATA_KEYS
+                if key in response.metadata
+            },
+        }
+        return result
+
     async def _probe_health(self, name: str) -> dict[str, Any]:
         """Probe a provider and return its health dict (includes ``available``)."""
         return (await self.manager.health_monitor.probe(name)).to_dict()
@@ -574,7 +811,7 @@ class LeanMCPInterface:
         """Setup the 3 meta-tools for dynamic discovery."""
 
         @self.app.tool(
-            description="Discover llm-cli-runner tools (3 total) for LLM completions and provider management. USE WHEN: running LLM queries, checking providers, multi-provider access"
+            description="Discover llm-cli-runner tools (4 total) for LLM completions and provider management. USE WHEN: running LLM queries, checking providers, multi-provider access"
         )
         def discover_tools(pattern: str = "") -> dict[str, Any]:
             tools = []
