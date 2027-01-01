@@ -96,6 +96,10 @@ class CacheKeyGenerator:
             "system_prompt": request.system_prompt,
         }
 
+        # Only when set, so keys for requests without effort are unchanged
+        if request.effort is not None:
+            key_content["effort"] = request.effort
+
         # Include metadata if configured
         if self.include_metadata and request.metadata:
             # Sort metadata keys for deterministic hashing

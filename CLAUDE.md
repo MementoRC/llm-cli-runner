@@ -43,6 +43,7 @@ pixi run serve                    # Start MCP server
 
 - Providers implement a common interface for LLM completions
 - `claude` (alias `anthropic`, `ProviderType.ANTHROPIC`) wraps the Claude Code CLI in isolated print mode using the user's subscription login (no API key). It is explicit-only: never auto-routed or used as a fallback
+- `llm_review` (`review.py`) sends a diff to the isolated `claude` provider (prompt-only, no tools, explicit, no fallback) with a fixed reviewer system prompt and returns HIGH/MED/LOW findings with parsed counts and `format_ok`
 - Configuration via `utils/config.py` with environment variable support
 - Structured logging via `utils/logging.py` with correlation IDs
 - MCP tools exposed via the lean FastMCP interface in `lean_mcp_interface.py` (`create_lean_interface`)

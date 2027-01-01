@@ -138,6 +138,15 @@ class TestCacheKeyGenerator:
 
         assert key1 != key2
 
+    def test_effort_affects_key_and_absent_effort_is_stable(self):
+        """Different efforts must not share a key; unset effort keeps old keys."""
+        base = {"prompt": "Hello", "provider": ProviderType.GEMINI}
+        none_key = self.generator.generate_request_key(LLMRequest(**base))
+        low = self.generator.generate_request_key(LLMRequest(**base, effort="low"))
+        high = self.generator.generate_request_key(LLMRequest(**base, effort="high"))
+        assert len({none_key, low, high}) == 3
+        assert none_key == self.generator.generate_request_key(LLMRequest(**base))
+
     def test_provider_key_generation(self):
         """Test provider-specific key generation."""
         key1 = self.generator.generate_provider_key("gemini")
